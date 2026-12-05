@@ -356,7 +356,7 @@ a:not(.btn):hover { color: var(--ink); }
   function normVideo(v) {
     v = v && typeof v === 'object' ? v : {};
     var minutes = Math.round(Number(v.minutes)), order = Number(v.order);
-    return {
+    var out = {
       title: typeof v.title === 'string' && v.title.trim() ? v.title.trim().slice(0, 80) : '未命名影片',
       url: safeUrl(v.url),
       yt: validYt(v.yt),
@@ -368,6 +368,8 @@ a:not(.btn):hover { color: var(--ink); }
       at: Number(v.at) || 0,
       del: v.del === true
     };
+    if (v.minAuto === true) out.minAuto = true;   // 長度還沒確定，第一次播放時照影片實際長度改
+    return out;
   }
   function okId(k) { return /^[A-Za-z0-9_-]{1,40}$/.test(k); }
   function normVideos(o) {
@@ -465,7 +467,7 @@ a:not(.btn):hover { color: var(--ink); }
   // ---------- 畫面狀態 ----------
   var state = {
     screen: 'home', menu: false, panel: null, sheet: null, confirmDelete: false,
-    skip: 0, notice: null, form: null, play: null, lastDone: null, menuSub: null
+    skip: 0, notice: null, form: null, play: null, lastDone: null, menuSub: null, imp: null
   };
 
   // ---------- 雲端同步（和好好呼吸同一套登入） ----------
@@ -779,6 +781,22 @@ a:not(.btn):hover { color: var(--ink); }
       '<button class="btn btn-secondary" data-act="home">回首頁</button></div></main>';
   }
 
+  function importHTML() {
+    var list = state.imp, fresh = list.filter(function (it) { return !it.exists; });
+    return '<main class="screen task">' +
+      '<button class="back" data-act="home">← 返回</button>' +
+      '<h2 class="h2">加入影片</h2>' +
+      '<p class="desc lead">' + (fresh.length ? '要把這 ' + fresh.length + ' 支影片加到「我的影片」嗎？' : '這些影片都已經在「我的影片」裡了。') + '</p>' +
+      noticeHTML() +
+      '<div class="vlist">' + list.map(function (it) {
+        return '<div class="vrow">' + thumb({ yt: it.yt, type: it.type }) + '<span class="vtext"><span class="vname">' + esc(it.title) + '</span><span class="vmeta">' +
+          (it.exists ? '已經加過了' : (it.minutes ? it.minutes + ' 分鐘' : '長度第一次播放時自動填入') + ' · ' + typeName(it.type)) + '</span></span></div>';
+      }).join('') + '</div>' +
+      '<div class="bottom">' + (fresh.length ? '<button class="btn btn-primary" data-act="import-go">全部加入</button>' : '') +
+        '<button class="btn btn-secondary" data-act="home">' + (fresh.length ? '取消' : '回首頁') + '</button></div>' +
+      '</main>';
+  }
+
   function formHTML() {
     var f = state.form, st = urlStatus(f.url), edit = !!f.id;
     return '<main class="screen task">' +
@@ -820,6 +838,7 @@ a:not(.btn):hover { color: var(--ink); }
     if (state.screen === 'play' && state.play) html = playHTML();
     else if (state.screen === 'done') html = doneHTML();
     else if (state.screen === 'form' && state.form) html = formHTML();
+    else if (state.screen === 'import' && state.imp) html = importHTML();
     else { state.screen = 'home'; html = homeHTML(); }
     $app.innerHTML = html;
     if (state.screen === 'play') afterPlayMount();
@@ -888,11 +907,11 @@ a:not(.btn):hover { color: var(--ink); }
         host: YT_HOST, videoId: p.yt, width: '100%', height: '100%',
         playerVars: { playsinline: 1, rel: 0, modestbranding: 1 },
         events: {
-          onReady: function (e) { if (state.play !== p) return; p.st = 'ready'; vmsg(''); try { e.target.playVideo(); } catch (err) {} updatePlay(); },
+          onReady: function (e) { if (state.play !== p) return; p.st = 'ready'; vmsg(''); fixMinutes(p, e.target); try { e.target.playVideo(); } catch (err) {} updatePlay(); },
           onStateChange: function (e) {
             if (state.play !== p) return;
             if (e.data === 0) { finish(true); return; }
-            if (e.data === 1) p.st = 'playing'; else if (e.data === 2) p.st = 'paused';
+            if (e.data === 1) { p.st = 'playing'; fixMinutes(p, e.target); } else if (e.data === 2) p.st = 'paused';
             updatePlay();
           },
           onError: function () { if (state.play !== p) return; p.st = 'error'; vmsg('error'); updatePlay(); }
@@ -927,6 +946,18 @@ a:not(.btn):hover { color: var(--ink); }
       ? ({ loading: '正在載入影片', ready: '按下影片開始', playing: '跟著影片做', paused: '暫停中', error: '到 YouTube 看影片' }[p.st] || '跟著影片做')
       : (rem <= 0 ? '時間到' : '跟著影片做');
   }
+  function fixMinutes(p, pl) {
+    var v = data.videos[p.videoId], dur = 0;
+    if (!v || !v.minAuto) return;
+    try { dur = pl.getDuration() || 0; } catch (e) {}
+    if (!dur) return;
+    var m = Math.min(300, Math.max(1, Math.round(dur / 60)));
+    var nv = Object.assign({}, v, { minutes: m, at: Date.now() });
+    delete nv.minAuto;
+    data.videos[p.videoId] = nv;
+    p.minutes = m;
+    changed();
+  }
   function finish(auto) {
     var p = state.play;
     if (!p || p.finishing) return;
@@ -940,6 +971,44 @@ a:not(.btn):hover { color: var(--ink); }
 
   // ---------- 加入／編輯影片 ----------
   var urlTimer = 0;
+  // 網址帶 ?add=[["YouTube 影片 ID","名字",分鐘,"類型"], …]，一次加入多支
+  function parseImport(raw) {
+    var arr;
+    try { arr = JSON.parse(raw); } catch (e) { return null; }
+    if (!Array.isArray(arr)) return null;
+    var seen = {}, have = {}, out = [];
+    videoList().forEach(function (v) { if (v.yt) have[v.yt] = true; });
+    arr.slice(0, 30).forEach(function (it) {
+      if (!Array.isArray(it)) it = [it];
+      var yt = validYt(it[0]);
+      if (!yt || seen[yt]) return;
+      seen[yt] = true;
+      var m = Math.round(Number(it[2]));
+      out.push({
+        yt: yt,
+        title: typeof it[1] === 'string' && it[1].trim() ? it[1].trim().slice(0, 80) : '未命名影片',
+        minutes: isFinite(m) && m >= 1 && m <= 300 ? m : 0,
+        type: TYPE_KEYS.indexOf(it[3]) >= 0 ? it[3] : 'other',
+        exists: !!have[yt]
+      });
+    });
+    return out.length ? out : null;
+  }
+  function importGo() {
+    var now = Date.now(), n = 0;
+    var top = videoList().reduce(function (m, v) { return Math.max(m, v.order); }, 0);
+    state.imp.forEach(function (it) {
+      if (it.exists) return;
+      n++;
+      var v = normVideo({ title: it.title, url: 'https://www.youtube.com/watch?v=' + it.yt, yt: it.yt, type: it.type, minutes: it.minutes || 15, inRotation: true, order: top + n, createdAt: now + n, at: now + n });
+      if (!it.minutes) v.minAuto = true;
+      data.videos[rid()] = v;
+    });
+    if (n) changed();
+    state.imp = null; state.skip = 0;
+    go('home', { text: '已加入 ' + n + ' 支影片。' });
+  }
+
   function openForm(id, share) {
     var v = id ? getVideo(id) : null;
     state.form = v
@@ -1051,6 +1120,7 @@ a:not(.btn):hover { color: var(--ink); }
       case 'type': f.type = TYPE_KEYS.indexOf(val) >= 0 ? val : 'other'; renderFormControls(); break;
       case 'rot': f.inRotation = !f.inRotation; renderFormControls(); break;
       case 'save-video': saveVideo(); break;
+      case 'import-go': importGo(); break;
       case 'order':
         data.settings.order = val === 'random' ? 'random' : 'rotate'; data.settings.at = Date.now();
         changed(); state.skip = 0; mount(); break;
@@ -1083,17 +1153,19 @@ a:not(.btn):hover { color: var(--ink); }
   });
 
   // ---------- 啟動 ----------
-  var share = null;
+  var share = null, imp = null;
   try {
     var q = new URLSearchParams(location.search);
     var raw = [q.get('url'), q.get('text')].filter(Boolean).join(' ');
     var m = raw.match(/https?:\/\/\S+/);
     if (m) share = { url: m[0], title: (q.get('title') || '').trim() };
-    if (q.has('url') || q.has('text') || q.has('title')) history.replaceState(null, '', location.pathname + location.hash);
+    if (q.get('add')) imp = parseImport(q.get('add'));
+    if (q.has('url') || q.has('text') || q.has('title') || q.has('add')) history.replaceState(null, '', location.pathname + location.hash);
   } catch (e) {}
   applyUi();
   persist();
-  if (share) openForm(null, share); else mount();
+  if (imp) { state.imp = imp; go('import'); }
+  else if (share) openForm(null, share); else mount();
   if (syncOn) {
     try { sync = JSON.parse(localStorage.getItem(LS_SYNC) || 'null'); } catch (e) { sync = null; }
     if (sync) loadGis().catch(function () {});   // 先載入，按「立即同步」時才能馬上跳出 Google 的視窗
